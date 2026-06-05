@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
+import hashlib
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+import httpx
 from dotenv import load_dotenv
 from notion_client import Client
+
+import anythingllm
 
 load_dotenv()
 
@@ -12,6 +19,8 @@ LOCAL_KB_DIR = os.environ.get("LOCAL_KB_DIR", "/Users/your-username/Documents/no
 CHECK_PAST_HOURS = int(os.environ.get("CHECK_PAST_HOURS", "24"))
 SEARCH_PAGE_SIZE = int(os.environ.get("SEARCH_PAGE_SIZE", "100"))
 INCLUDE_DATABASE_ROWS = os.environ.get("INCLUDE_DATABASE_ROWS", "false").lower() in ("1", "true", "yes")
+LOCALIZE_IMAGES = os.environ.get("LOCALIZE_IMAGES", "true").lower() in ("1", "true", "yes")
+IMAGES_DIR_NAME = os.environ.get("IMAGES_DIR", "assets")
 
 notion = Client(auth=NOTION_TOKEN)
 
@@ -19,7 +28,7 @@ notion = Client(auth=NOTION_TOKEN)
 def build_local_id_map():
     id_to_path_map = {}
     notion_id_pattern = re.compile(r" ([a-f0-9]{32})\.md$")
-    print("正在扫描本地目录建立索引...")
+    print("Scanning local directory to build index...")
     for root, _, files in os.walk(LOCAL_KB_DIR):
         for file in files:
             if not file.endswith(".md"):
@@ -27,7 +36,7 @@ def build_local_id_map():
             match = notion_id_pattern.search(file)
             if match:
                 id_to_path_map[match.group(1)] = os.path.join(root, file)
-    print(f"本地索引建立完毕，共找到 {len(id_to_path_map)} 个历史 Markdown 文件。")
+    print(f"Local index built: {len(id_to_path_map)} historical Markdown file(s) found.")
     return id_to_path_map
 
 
@@ -134,6 +143,14 @@ def blocks_to_markdown(blocks):
         elif btype == "divider":
             lines.append("---")
             lines.append("")
+        elif btype == "image":
+            img = block.get("image") or {}
+            source = img.get("file") or img.get("external") or {}
+            url = source.get("url", "")
+            caption = rich_text_to_markdown(img.get("caption") or [])
+            if url:
+                lines.append(f"![{caption}]({url})")
+                lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -152,10 +169,85 @@ def get_page_markdown(page_id):
     return blocks_to_markdown(blocks)
 
 
+IMG_MD_PATTERN = re.compile(r'!\[([^\]]*)\]\((https?://[^\s\)]+)\)')
+_EXT_BY_CONTENT_TYPE = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+    "image/svg+xml": ".svg",
+    "image/tiff": ".tiff",
+}
+_KNOWN_EXTS = set(_EXT_BY_CONTENT_TYPE.values()) | {".jpeg", ".heic"}
+
+
+def _detect_image_ext(url, content_type):
+    """Pick a file extension from the URL path or response Content-Type."""
+    path = urlparse(url).path
+    last = path.rsplit("/", 1)[-1]
+    if "." in last:
+        ext = "." + last.rsplit(".", 1)[-1].lower()
+        if ext in _KNOWN_EXTS:
+            return ext
+    if content_type:
+        return _EXT_BY_CONTENT_TYPE.get(content_type.split(";")[0].strip().lower(), ".bin")
+    return ".bin"
+
+
+def localize_markdown_images(md_content, page_id_32):
+    """Download remote images in `md_content` to `<LOCAL_KB_DIR>/<IMAGES_DIR_NAME>/`
+    and rewrite their URLs in the Markdown to local relative paths.
+
+    Notion's S3 image URLs expire in ~1h, so the local copy is the durable
+    form for any RAG / agent that reads the file later. Dedup is by URL hash
+    — if `img_<hash>.<ext>` already exists on disk the URL is rewritten but
+    the download is skipped.
+
+    Returns (new_md_content, downloaded_count).
+    """
+    if not LOCALIZE_IMAGES:
+        return md_content, 0
+
+    matches = IMG_MD_PATTERN.findall(md_content)
+    if not matches:
+        return md_content, 0
+
+    images_dir = Path(LOCAL_KB_DIR) / IMAGES_DIR_NAME
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    downloaded = 0
+    with httpx.Client(timeout=30, follow_redirects=True) as client:
+        for _, remote_url in matches:
+            url_hash = hashlib.md5(remote_url.encode()).hexdigest()[:16]
+            existing = next(iter(images_dir.glob(f"img_{url_hash}.*")), None)
+            if existing is not None:
+                md_content = md_content.replace(remote_url, f"{IMAGES_DIR_NAME}/{existing.name}")
+                continue
+            try:
+                resp = client.get(remote_url)
+            except httpx.HTTPError as e:
+                print(f"   -> image fetch error ({url_hash[:8]}): {e}")
+                continue
+            if resp.status_code >= 400:
+                print(f"   -> image HTTP {resp.status_code} ({url_hash[:8]})")
+                continue
+            ext = _detect_image_ext(remote_url, resp.headers.get("content-type"))
+            final_name = f"img_{url_hash}{ext}"
+            final_path = images_dir / final_name
+            with open(final_path, "wb") as f:
+                f.write(resp.content)
+            md_content = md_content.replace(remote_url, f"{IMAGES_DIR_NAME}/{final_name}")
+            downloaded += 1
+
+    return md_content, downloaded
+
+
 def incremental_sync():
     local_files_map = build_local_id_map()
     time_threshold = datetime.now(timezone.utc) - timedelta(hours=CHECK_PAST_HOURS)
-    print(f"开始云端比对，查找自 {time_threshold.strftime('%Y-%m-%d %H:%M:%S')} 以来修改过的笔记...")
+    print(f"Starting cloud diff, looking for pages modified since {time_threshold.strftime('%Y-%m-%d %H:%M:%S')}...")
 
     updated_count = 0
     skipped_count = 0
@@ -174,15 +266,25 @@ def incremental_sync():
 
         try:
             md_content = get_page_markdown(page_id_raw)
+            md_content, img_count = localize_markdown_images(md_content, page_id_32)
             with open(target_file_path, "w", encoding="utf-8") as f:
                 f.write(md_content)
-            print(f" ->  【{title}】 (更新时间: {last_edited_time.astimezone().strftime('%m-%d %H:%M')}) 已更新")
+            print(f" ->  [{title}] (updated: {last_edited_time.astimezone().strftime('%m-%d %H:%M')})")
+            if img_count:
+                print(f"   -> localized {img_count} image(s) to {IMAGES_DIR_NAME}/")
             updated_count += 1
+
+            anythingllm.log_update(title, str(target_file_path), page_id_32)
+
+            if anythingllm.is_enabled():
+                ok, msg = anythingllm.push(title, md_content, page_id_32)
+                prefix = "   -> AnythingLLM" if ok else "   -> AnythingLLM push failed:"
+                print(f"{prefix} {msg}")
         except Exception as e:
-            print(f" ->  拉取 【{title}】 Markdown 内容失败: {e}")
+            print(f" ->  Failed to fetch Markdown for [{title}]: {e}")
             skipped_count += 1
 
-    print(f"同步任务结束。本次共增量更新了 {updated_count} 篇笔记，失败 {skipped_count} 篇。")
+    print(f"Sync finished. Updated {updated_count} page(s), {skipped_count} failure(s).")
 
 
 if __name__ == "__main__":
