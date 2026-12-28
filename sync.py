@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import hashlib
 import os
 import re
@@ -16,7 +17,6 @@ load_dotenv()
 
 NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "your_secret_token_here")
 LOCAL_KB_DIR = os.environ.get("LOCAL_KB_DIR", "/Users/your-username/Documents/notion_kb")
-CHECK_PAST_HOURS = int(os.environ.get("CHECK_PAST_HOURS", "24"))
 SEARCH_PAGE_SIZE = int(os.environ.get("SEARCH_PAGE_SIZE", "100"))
 INCLUDE_DATABASE_ROWS = os.environ.get("INCLUDE_DATABASE_ROWS", "false").lower() in ("1", "true", "yes")
 LOCALIZE_IMAGES = os.environ.get("LOCALIZE_IMAGES", "true").lower() in ("1", "true", "yes")
@@ -244,10 +244,34 @@ def localize_markdown_images(md_content, page_id_32):
     return md_content, downloaded
 
 
+def _resolve_past_window():
+    """Resolve the lookback window for sync, in priority order:
+    CLI --hours / --days > env CHECK_PAST_HOURS / CHECK_PAST_DAYS > 24h default.
+    If both hours and days resolve to a positive value, days wins.
+    """
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--hours", type=int, default=None,
+                        help="Look back this many hours")
+    parser.add_argument("--days", type=int, default=None,
+                        help="Look back this many days")
+    args, _ = parser.parse_known_args()
+
+    days = args.days if args.days is not None else int(os.environ.get("CHECK_PAST_DAYS", "0"))
+    hours = args.hours if args.hours is not None else int(os.environ.get("CHECK_PAST_HOURS", "0"))
+
+    if days > 0:
+        return timedelta(days=days)
+    if hours > 0:
+        return timedelta(hours=hours)
+    return timedelta(hours=24)
+
+
 def incremental_sync():
     local_files_map = build_local_id_map()
-    time_threshold = datetime.now(timezone.utc) - timedelta(hours=CHECK_PAST_HOURS)
-    print(f"Starting cloud diff, looking for pages modified since {time_threshold.strftime('%Y-%m-%d %H:%M:%S')}...")
+    past_window = _resolve_past_window()
+    time_threshold = datetime.now(timezone.utc) - past_window
+    print(f"Starting cloud diff, looking for pages modified in the last {past_window} "
+          f"(since {time_threshold.strftime('%Y-%m-%d %H:%M:%S')})...")
 
     updated_count = 0
     skipped_count = 0
@@ -274,9 +298,8 @@ def incremental_sync():
                 print(f"   -> localized {img_count} image(s) to {IMAGES_DIR_NAME}/")
             updated_count += 1
 
-            anythingllm.log_update(title, str(target_file_path), page_id_32)
-
             if anythingllm.is_enabled():
+                anythingllm.log_update(title, str(target_file_path), page_id_32)
                 ok, msg = anythingllm.push(title, md_content, page_id_32)
                 prefix = "   -> AnythingLLM" if ok else "   -> AnythingLLM push failed:"
                 print(f"{prefix} {msg}")
